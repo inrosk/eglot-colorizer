@@ -443,6 +443,13 @@ Intended for `post-command-hook'."
   "Clean up timers when a colorized buffer is killed."
   (eglot-colorizer--cancel-timers))
 
+(defun eglot-colorizer--on-managed-off ()
+  "Disable `eglot-colorizer-mode' when `eglot--managed-mode' turns off.
+Emacs 29.1's bundled Eglot does not run `eglot-managed-mode-hook' on
+teardown, so this ensures cleanup across all Eglot versions."
+  (when (and eglot-colorizer-mode (not (eglot-managed-p)))
+    (eglot-colorizer-mode -1)))
+
 ;;; Minor modes
 
 ;;;###autoload
@@ -454,12 +461,16 @@ Intended for `post-command-hook'."
         (add-hook 'after-change-functions #'eglot-colorizer--schedule nil t)
         (add-hook 'post-command-hook #'eglot-colorizer--sync-point nil t)
         (add-hook 'kill-buffer-hook #'eglot-colorizer--on-kill-buffer nil t)
+        (with-suppressed-warnings ((obsolete eglot--managed-mode-hook))
+          (add-hook 'eglot--managed-mode-hook #'eglot-colorizer--on-managed-off nil t))
         (when (boundp 'enable-theme-functions)
           (add-hook 'enable-theme-functions #'eglot-colorizer--on-theme-change))
         (eglot-colorizer--schedule-startup))
     (remove-hook 'after-change-functions #'eglot-colorizer--schedule t)
     (remove-hook 'post-command-hook #'eglot-colorizer--sync-point t)
     (remove-hook 'kill-buffer-hook #'eglot-colorizer--on-kill-buffer t)
+    (with-suppressed-warnings ((obsolete eglot--managed-mode-hook))
+      (remove-hook 'eglot--managed-mode-hook #'eglot-colorizer--on-managed-off t))
     (eglot-colorizer--cancel-timers)
     (eglot-colorizer--clear)
     (eglot-colorizer--maybe-remove-theme-hook)))

@@ -355,9 +355,11 @@ HANDLER is called as (funcall HANDLER server method params success-fn)."
               (eglot-colorizer--managed-mode-hook)
               (should eglot-colorizer-mode)
               (should (= (length (eglot-colorizer-test--overlays)) 1))
-              ;; Detaching Eglot disables the mode and removes overlays.
+              ;; Detaching Eglot disables the mode and removes overlays, even if
+              ;; only `eglot--managed-mode-hook' fires (Emacs 29.1 bundled Eglot).
               (setq managed nil)
-              (eglot-colorizer--managed-mode-hook)
+              (with-suppressed-warnings ((obsolete eglot--managed-mode-hook))
+                (run-hooks 'eglot--managed-mode-hook))
               (should-not eglot-colorizer-mode)
               (should (null (eglot-colorizer-test--overlays))))
           (when eglot-colorizer-mode
@@ -417,6 +419,7 @@ HANDLER is called as (funcall HANDLER server method params success-fn)."
                 (accept-process-output nil 0.05)))
             ;; Shutting down Eglot must disable the mode and clear overlays.
             (eglot-shutdown (eglot-current-server))
+            (should-not (eglot-managed-p))
             (should-not eglot-colorizer-mode)
             (should (null (eglot-colorizer-test--overlays)))))
       (when (buffer-live-p buf)

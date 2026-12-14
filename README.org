@@ -165,8 +165,8 @@ both CSS and Tailwind servers), you can also concatenate their lists in
 
 The package uses Eglot's private =eglot--lsp-position-to-point=,
 =eglot--TextDocumentIdentifier=, and =eglot--signal-textDocument/didChange=
-helpers (plus =eglot--server-capable= as a fallback on Emacs 29.1's bundled
-Eglot). Check these when upgrading Eglot.
+helpers (plus =eglot--server-capable= and =eglot--managed-mode-hook= for
+Emacs 29.1's bundled Eglot). Check these when upgrading Eglot.
 
 Run byte-compilation and the ERT test suite (including a live Eglot
 integration test using =test/mock-color-lsp.py= when =python3= is available)
