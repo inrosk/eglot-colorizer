@@ -363,5 +363,71 @@ HANDLER is called as (funcall HANDLER server method params success-fn)."
           (when eglot-colorizer-mode
             (eglot-colorizer-mode -1)))))))
 
+;;; Live Eglot integration test
+
+(defconst eglot-colorizer-test--mock-server
+  (expand-file-name
+   "mock-color-lsp.py"
+   (file-name-directory (or load-file-name buffer-file-name default-directory)))
+  "Path to the minimal stdio LSP color server used by live integration tests.")
+
+(ert-deftest eglot-colorizer-live-eglot ()
+  "Exercise a real Eglot connection end to end against `mock-color-lsp.py'."
+  (skip-unless (and (executable-find "python3")
+                    (file-exists-p eglot-colorizer-test--mock-server)))
+  (let* ((root (file-name-as-directory (make-temp-file "eglot-colorizer-" t)))
+         (file (expand-file-name "palette.txt" root))
+         (eglot-sync-connect t)
+         (eglot-autoshutdown t)
+         (eglot-colorizer-startup-delays nil)
+         (eglot-colorizer-reveal-at-point nil)
+         (eglot-colorizer-backdrop "#000000")
+         (eglot-colorizer-modes t)
+         (eglot-server-programs
+          `((text-mode . ("python3" ,eglot-colorizer-test--mock-server))))
+         (project-find-functions (list (lambda (_) (cons 'transient root))))
+         (was-global global-eglot-colorizer-mode)
+         buf)
+    (with-temp-file file (insert "primary: #ff0000;\n"))
+    (unwind-protect
+        (progn
+          (global-eglot-colorizer-mode 1)
+          (setq buf (find-file-noselect file))
+          (with-current-buffer buf
+            (text-mode)
+            (call-interactively #'eglot)
+            (should (eglot-managed-p))
+            (should eglot-colorizer-mode)
+            (with-timeout (5 (ert-fail "Timed out waiting for initial colors"))
+              (while (null (eglot-colorizer-test--overlays))
+                (accept-process-output nil 0.05)))
+            (let ((ov (car (eglot-colorizer-test--overlays))))
+              (should (equal (buffer-substring (overlay-start ov) (overlay-end ov))
+                             "#ff0000"))
+              (should (equal (overlay-get ov 'eglot-colorizer-color) "#ff0000")))
+            ;; Edit buffer and refresh to verify didChange + updated documentColor.
+            (goto-char (point-min))
+            (search-forward "#ff0000")
+            (replace-match "#00ff00")
+            (eglot-colorizer-refresh)
+            (with-timeout (5 (ert-fail "Timed out waiting for updated colors"))
+              (while (not (equal (overlay-get (car (eglot-colorizer-test--overlays))
+                                              'eglot-colorizer-color)
+                                 "#00ff00"))
+                (accept-process-output nil 0.05)))
+            ;; Shutting down Eglot must disable the mode and clear overlays.
+            (eglot-shutdown (eglot-current-server))
+            (should-not eglot-colorizer-mode)
+            (should (null (eglot-colorizer-test--overlays)))))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf
+          (when (eglot-current-server)
+            (ignore-errors (eglot-shutdown (eglot-current-server))))
+          (set-buffer-modified-p nil))
+        (kill-buffer buf))
+      (unless was-global
+        (global-eglot-colorizer-mode -1))
+      (delete-directory root t))))
+
 (provide 'eglot-colorizer-test)
 ;;; eglot-colorizer-test.el ends here

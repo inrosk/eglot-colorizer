@@ -8,6 +8,12 @@ queries any language server that advertises =colorProvider= (such as
 =vue-language-server=, or =dart=) and paints color tokens directly in the
 buffer.
 
+[[file:docs/background.png]]
+
+/Default =background= style: translucent classes (=bg-indigo-500/40=) blend
+against the editor theme, and the swatch under point (=bg-amber-300=) is
+outlined so the cursor stays legible./
+
 * Highlights
 
 - *Server-agnostic:* works with any LSP server that implements
@@ -115,6 +121,8 @@ Prefix swatch (leaves syntax highlighting intact):
       eglot-colorizer-swatch-string "■ ") ; or "  " for a solid color block
 #+end_src
 
+[[file:docs/swatch.png]]
+
 Pin a light backdrop when editing light-theme pages inside a dark Emacs theme:
 
 #+begin_src emacs-lisp
@@ -155,7 +163,14 @@ both CSS and Tailwind servers), you can also concatenate their lists in
 
 * Development
 
-Run byte-compilation and the ERT test suite from the repository root:
+The package uses Eglot's private =eglot--lsp-position-to-point=,
+=eglot--TextDocumentIdentifier=, and =eglot--signal-textDocument/didChange=
+helpers (plus =eglot--server-capable= as a fallback on Emacs 29.1's bundled
+Eglot). Check these when upgrading Eglot.
+
+Run byte-compilation and the ERT test suite (including a live Eglot
+integration test using =test/mock-color-lsp.py= when =python3= is available)
+from the repository root:
 
 #+begin_src sh
 emacs -Q --batch -L . \
