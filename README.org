@@ -1,0 +1,170 @@
+#+title: eglot-colorizer
+
+Render LSP =textDocument/documentColor= swatches in [[https://www.gnu.org/software/emacs/manual/html_node/eglot/][Eglot]] buffers.
+
+Eglot has no built-in support for LSP document colors. =eglot-colorizer=
+queries any language server that advertises =colorProvider= (such as
+=tailwindcss-language-server=, =vscode-css-language-server=,
+=vue-language-server=, or =dart=) and paints color tokens directly in the
+buffer.
+
+* Highlights
+
+- *Server-agnostic:* works with any LSP server that implements
+  =textDocument/documentColor= without hardcoding class lists or regexes.
+- *Multiple display styles:* filled background (default), VS Code-style
+  prefix swatch (=■ =), box outline, underline, or a custom renderer.
+- *Cursor-safe background mode:* optionally outlines the swatch under point
+  so the cursor never disappears against a matching color.
+- *Translucent colors:* alpha-blends semi-transparent colors (such as
+  Tailwind's =bg-white/50= or CSS =rgba(...)=) against your theme background
+  or a pinned backdrop color, updating automatically on theme changes.
+- *Async & race-free:* debounces edits, drops stale async replies, and
+  retries briefly after startup for slow-booting servers like Tailwind.
+
+* Installation
+
+Requires Emacs 29.1 or later (works with the bundled Eglot).
+
+** Vanilla Emacs
+
+Run =M-x package-vc-install= and enter this repository URL:
+
+#+begin_example
+https://github.com/inrosk/eglot-colorizer
+#+end_example
+
+Add to your init file:
+
+#+begin_src emacs-lisp
+(require 'eglot-colorizer)
+(global-eglot-colorizer-mode 1)
+#+end_src
+
+** use-package
+
+Emacs 30 and later support the built-in =:vc= keyword. On Emacs 29, install
+with =package-vc-install= first and omit the =:vc= line.
+
+#+begin_src emacs-lisp
+(use-package eglot-colorizer
+  :vc (:url "https://github.com/inrosk/eglot-colorizer" :rev :newest)
+  :after eglot
+  :config
+  (global-eglot-colorizer-mode 1))
+#+end_src
+
+** straight.el
+
+#+begin_src emacs-lisp
+(straight-use-package
+ '(eglot-colorizer :type git :host github :repo "inrosk/eglot-colorizer"))
+(with-eval-after-load 'eglot
+  (require 'eglot-colorizer)
+  (global-eglot-colorizer-mode 1))
+#+end_src
+
+** Doom Emacs
+
+In =packages.el=:
+
+#+begin_src emacs-lisp
+(package! eglot-colorizer
+  :recipe (:host github :repo "inrosk/eglot-colorizer"))
+#+end_src
+
+In =config.el=:
+
+#+begin_src emacs-lisp
+(use-package! eglot-colorizer
+  :after eglot
+  :config
+  (global-eglot-colorizer-mode 1))
+#+end_src
+
+Run =doom sync= and restart Emacs.
+
+* Usage
+
+- =M-x global-eglot-colorizer-mode= — automatically enable in every Eglot
+  buffer whose server advertises =:colorProvider= (and disable cleanly when
+  Eglot detaches).
+- =M-x eglot-colorizer-mode= — toggle color swatches in the current buffer.
+- =M-x eglot-colorizer-refresh= — request fresh colors immediately.
+
+* Customization
+
+| Option                              | Default     | Description                                                   |
+|-------------------------------------+-------------+---------------------------------------------------------------|
+| =eglot-colorizer-style=             | ='background= | ='background=, ='swatch=, ='box=, ='underline=, or a function. |
+| =eglot-colorizer-swatch-string=     | ="■ "=       | Prefix string used when style is ='swatch=.                   |
+| =eglot-colorizer-reveal-at-point=   | =t=         | Outline the swatch under point in ='background= style.        |
+| =eglot-colorizer-backdrop=          | =nil=       | Backdrop for alpha blending (=nil= uses the =default= face).  |
+| =eglot-colorizer-idle-delay=        | =0.5=       | Idle delay in seconds before refreshing after edits.          |
+| =eglot-colorizer-startup-delays=    | ='(0.5 3 8)= | Startup retry delays in seconds; canceled once colors arrive. |
+| =eglot-colorizer-request-timeout=   | =10=        | Timeout in seconds for LSP requests.                          |
+| =eglot-colorizer-modes=             | =t=         | Restrict global mode to a list of major modes or a predicate. |
+| =eglot-colorizer-overlay-priority=  | =nil=       | Optional integer overlay priority.                            |
+
+** Display styles
+
+Prefix swatch (leaves syntax highlighting intact):
+
+#+begin_src emacs-lisp
+(setq eglot-colorizer-style 'swatch
+      eglot-colorizer-swatch-string "■ ") ; or "  " for a solid color block
+#+end_src
+
+Pin a light backdrop when editing light-theme pages inside a dark Emacs theme:
+
+#+begin_src emacs-lisp
+(setq eglot-colorizer-backdrop "#ffffff")
+#+end_src
+
+Custom renderer function:
+
+#+begin_src emacs-lisp
+(setq eglot-colorizer-style
+      (lambda (ov hex fg _alpha _info)
+        (overlay-put ov 'face `(:background ,hex :foreground ,fg :weight bold))))
+#+end_src
+
+* Multi-server setups (rassumfrassum + Tailwind CSS)
+
+Single-server Eglot connections (for example =vscode-css-language-server= or
+=tailwindcss-language-server= on its own) work with no extra configuration.
+
+If you multiplex multiple servers behind [[https://github.com/joaotavora/rassumfrassum][rassumfrassum]] (such as
+=typescript-language-server= + =tailwindcss-language-server=), stock =rass=
+routes unrecognized requests like =textDocument/documentColor= only to the
+primary server (=servers[0]=). To forward color requests to servers that
+advertise =colorProvider=, add this branch to your custom =LspLogic=
+subclass in your =rass= preset:
+
+#+begin_src python
+class MyLogic(LspLogic):
+    async def on_client_request(self, method, params, servers):
+        if method in ("textDocument/documentColor", "textDocument/colorPresentation"):
+            return [s for s in servers if s.caps.get("colorProvider")]
+        return await super().on_client_request(method, params, servers)
+#+end_src
+
+If more than one multiplexed server advertises =colorProvider= (for example
+both CSS and Tailwind servers), you can also concatenate their lists in
+=process_responses=.
+
+* Development
+
+Run byte-compilation and the ERT test suite from the repository root:
+
+#+begin_src sh
+emacs -Q --batch -L . \
+  --eval '(setq byte-compile-error-on-warn t)' \
+  -f batch-byte-compile eglot-colorizer.el test/eglot-colorizer-test.el
+
+emacs -Q --batch -L . \
+  -l test/eglot-colorizer-test.el \
+  -f ert-run-tests-batch-and-exit
+#+end_src
+
+See the [[file:CHANGELOG.org][changelog]] for release notes. Licensed under [[file:LICENSE][GPL-3.0-or-later]].

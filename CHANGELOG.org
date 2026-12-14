@@ -1,0 +1,14 @@
+#+title: eglot-colorizer changelog
+
+* 0.1.0 (unreleased)
+
+- Render LSP =textDocument/documentColor= swatches in any capable Eglot buffer.
+- Add =eglot-colorizer-mode=, =global-eglot-colorizer-mode=, and
+  =eglot-colorizer-refresh=.
+- Support ='background=, ='swatch=, ='box=, ='underline=, and custom renderer
+  functions.
+- Alpha-blend translucent colors against the editor theme or a pinned
+  backdrop, re-blending automatically on theme changes.
+- Reveal swatches under point as an outline in ='background= style.
+- Debounce edits, drop stale async replies, handle narrowed buffers, and
+  cancel startup retries as soon as initial colors arrive.

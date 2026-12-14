@@ -1,0 +1,342 @@
+;;; eglot-colorizer-test.el --- Tests for eglot-colorizer -*- lexical-binding: t; -*-
+
+;;; Commentary:
+
+;; ERT test suite for `eglot-colorizer'.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'ert)
+(require 'eglot-colorizer)
+
+(defun eglot-colorizer-test--overlays ()
+  "Return all `eglot-colorizer' overlays in the current buffer, sorted by start."
+  (sort (cl-remove-if-not
+         (lambda (ov) (overlay-get ov 'eglot-colorizer))
+         (save-restriction
+           (widen)
+           (overlays-in (point-min) (point-max))))
+        (lambda (a b) (< (overlay-start a) (overlay-start b)))))
+
+(defun eglot-colorizer-test--color-info (line start-col end-col r g b &optional a)
+  "Construct an LSP ColorInformation plist on LINE from START-COL to END-COL."
+  `(:range (:start (:line ,line :character ,start-col)
+            :end (:line ,line :character ,end-col))
+    :color (:red ,r :green ,g :blue ,b :alpha ,(or a 1.0))))
+
+(defmacro eglot-colorizer-test--with-mock-eglot (capable handler &rest body)
+  "Run BODY in a temp buffer with Eglot and JSON-RPC mocked.
+CAPABLE controls whether `:colorProvider' is advertised.
+HANDLER is called as (funcall HANDLER server method params success-fn)."
+  (declare (indent 2))
+  `(with-temp-buffer
+     (let ((eglot-colorizer-startup-delays nil))
+       (cl-letf (((symbol-function 'eglot-current-server)
+                  (lambda () 'mock-server))
+                 ((symbol-function 'eglot-managed-p)
+                  (lambda () t))
+                 ((symbol-function 'eglot-colorizer--capable-p)
+                  (lambda () ,capable))
+                 ((symbol-function 'eglot--signal-textDocument/didChange)
+                  #'ignore)
+                 ((symbol-function 'eglot--TextDocumentIdentifier)
+                  (lambda () '(:uri "file:///tmp/test.tsx")))
+                 ((symbol-function 'jsonrpc-async-request)
+                  (lambda (server method params &rest kwargs)
+                    (funcall ,handler server method params
+                             (plist-get kwargs :success-fn)))))
+         (unwind-protect
+             (progn ,@body)
+           (when eglot-colorizer-mode
+             (eglot-colorizer-mode -1)))))))
+
+;;; Color math tests
+
+(ert-deftest eglot-colorizer-parse-color ()
+  (should (equal (eglot-colorizer--parse-color "#ff8000") '(255.0 128.0 0.0)))
+  (should (equal (eglot-colorizer--parse-color "#0af") '(0.0 170.0 255.0)))
+  (should (equal (eglot-colorizer--parse-color "#ABCDEF") '(171.0 205.0 239.0)))
+  (should-not (eglot-colorizer--parse-color nil))
+  (should-not (eglot-colorizer--parse-color "unspecified-bg"))
+  (should-not (eglot-colorizer--parse-color "#12345")))
+
+(ert-deftest eglot-colorizer-clamp-and-blend ()
+  (should (= (eglot-colorizer--clamp-channel -0.5) 0))
+  (should (= (eglot-colorizer--clamp-channel 1.5) 255))
+  (should (= (eglot-colorizer--clamp-channel 0.5) 128))
+  (should (= (eglot-colorizer--clamp-channel nil) 0))
+  ;; 50% white over black -> #808080
+  (let ((eglot-colorizer-backdrop "#000000"))
+    (pcase-let ((`(,hex ,_fg ,alpha)
+                 (eglot-colorizer--resolve-color
+                  '(:red 1.0 :green 1.0 :blue 1.0 :alpha 0.5))))
+      (should (equal hex "#808080"))
+      (should (= alpha 0.5))))
+  ;; 50% black over white -> #808080
+  (let ((eglot-colorizer-backdrop "#ffffff"))
+    (pcase-let ((`(,hex ,_fg ,_alpha)
+                 (eglot-colorizer--resolve-color
+                  '(:red 0.0 :green 0.0 :blue 0.0 :alpha 0.5))))
+      (should (equal hex "#808080")))))
+
+(ert-deftest eglot-colorizer-contrast-foreground ()
+  (should (equal (eglot-colorizer--contrast-foreground 0 0 0) "#ffffff"))
+  (should (equal (eglot-colorizer--contrast-foreground 255 255 255) "#000000"))
+  (should (equal (eglot-colorizer--contrast-foreground 255 255 0) "#000000"))
+  (should (equal (eglot-colorizer--contrast-foreground 0 0 255) "#ffffff"))
+  (should (equal (eglot-colorizer--contrast-foreground 239 68 68) "#000000")))
+
+;;; Rendering style tests
+
+(ert-deftest eglot-colorizer-styles ()
+  (let ((info (eglot-colorizer-test--color-info 0 0 10 1.0 0.0 0.0 1.0))
+        (eglot-colorizer-backdrop "#000000"))
+    ;; background style
+    (let ((eglot-colorizer-style 'background)
+          (eglot-colorizer-reveal-at-point nil))
+      (eglot-colorizer-test--with-mock-eglot t
+          (lambda (_s _m _p cb) (funcall cb (vector info)))
+        (insert "bg-red-500 text-white")
+        (eglot-colorizer-mode 1)
+        (let ((ovs (eglot-colorizer-test--overlays)))
+          (should (= (length ovs) 1))
+          (should (equal (overlay-get (car ovs) 'face)
+                         '(:background "#ff0000" :foreground "#000000")))
+          (should-not (overlay-get (car ovs) 'before-string)))))
+    ;; swatch style (non-blank glyph -> :foreground)
+    (let ((eglot-colorizer-style 'swatch)
+          (eglot-colorizer-swatch-string "■ "))
+      (eglot-colorizer-test--with-mock-eglot t
+          (lambda (_s _m _p cb) (funcall cb (vector info)))
+        (insert "bg-red-500")
+        (eglot-colorizer-mode 1)
+        (let* ((ov (car (eglot-colorizer-test--overlays)))
+               (before (overlay-get ov 'before-string)))
+          (should (stringp before))
+          (should (equal (substring-no-properties before) "■ "))
+          (should (equal (get-text-property 0 'face before)
+                         '(:foreground "#ff0000")))
+          (should-not (overlay-get ov 'face)))))
+    ;; swatch style (whitespace -> :background)
+    (let ((eglot-colorizer-style 'swatch)
+          (eglot-colorizer-swatch-string "  "))
+      (eglot-colorizer-test--with-mock-eglot t
+          (lambda (_s _m _p cb) (funcall cb (vector info)))
+        (insert "bg-red-500")
+        (eglot-colorizer-mode 1)
+        (let* ((ov (car (eglot-colorizer-test--overlays)))
+               (before (overlay-get ov 'before-string)))
+          (should (equal (get-text-property 0 'face before)
+                         '(:background "#ff0000"))))))
+    ;; box style
+    (let ((eglot-colorizer-style 'box))
+      (eglot-colorizer-test--with-mock-eglot t
+          (lambda (_s _m _p cb) (funcall cb (vector info)))
+        (insert "bg-red-500")
+        (eglot-colorizer-mode 1)
+        (let ((ov (car (eglot-colorizer-test--overlays))))
+          (should (equal (overlay-get ov 'face)
+                         '(:box (:line-width -1 :color "#ff0000")))))))
+    ;; underline style
+    (let ((eglot-colorizer-style 'underline))
+      (eglot-colorizer-test--with-mock-eglot t
+          (lambda (_s _m _p cb) (funcall cb (vector info)))
+        (insert "bg-red-500")
+        (eglot-colorizer-mode 1)
+        (let ((ov (car (eglot-colorizer-test--overlays))))
+          (should (equal (overlay-get ov 'face)
+                         '(:underline (:color "#ff0000" :style line)))))))
+    ;; custom renderer function
+    (let* ((captured nil)
+           (eglot-colorizer-style
+            (lambda (ov hex fg alpha raw)
+              (setq captured (list hex fg alpha (plist-get raw :range)))
+              (overlay-put ov 'face `(:foreground ,hex)))))
+      (eglot-colorizer-test--with-mock-eglot t
+          (lambda (_s _m _p cb) (funcall cb (vector info)))
+        (insert "bg-red-500")
+        (eglot-colorizer-mode 1)
+        (let ((ov (car (eglot-colorizer-test--overlays))))
+          (should (equal (overlay-get ov 'face) '(:foreground "#ff0000")))
+          (should (equal (nth 0 captured) "#ff0000"))
+          (should (= (nth 2 captured) 1.0)))))))
+
+;;; Reveal-at-point tests
+
+(ert-deftest eglot-colorizer-reveal-at-point ()
+  (let ((eglot-colorizer-style 'background)
+        (eglot-colorizer-reveal-at-point t)
+        (eglot-colorizer-backdrop "#000000")
+        (c1 (eglot-colorizer-test--color-info 0 0 10 1.0 0.0 0.0))
+        (c2 (eglot-colorizer-test--color-info 0 11 22 0.0 0.0 1.0)))
+    (eglot-colorizer-test--with-mock-eglot t
+        (lambda (_s _m _p cb) (funcall cb (vector c1 c2)))
+      (insert "bg-red-500 bg-blue-500")
+      (goto-char (point-min))
+      (eglot-colorizer-mode 1)
+      (pcase-let ((`(,ov1 ,ov2) (eglot-colorizer-test--overlays)))
+        ;; Point is inside ov1 -> ov1 is outlined, ov2 is filled.
+        (should (equal (overlay-get ov1 'face)
+                       (overlay-get ov1 'eglot-colorizer-face-box)))
+        (should (equal (overlay-get ov2 'face)
+                       (overlay-get ov2 'eglot-colorizer-face-fill)))
+        ;; Point on the space right after ov1 (at overlay-end) -> both filled.
+        (goto-char (overlay-end ov1))
+        (eglot-colorizer--sync-point)
+        (should (equal (overlay-get ov1 'face)
+                       (overlay-get ov1 'eglot-colorizer-face-fill)))
+        (should (equal (overlay-get ov2 'face)
+                       (overlay-get ov2 'eglot-colorizer-face-fill)))
+        ;; Point enters ov2 -> ov2 outlined, ov1 filled.
+        (goto-char (overlay-start ov2))
+        (eglot-colorizer--sync-point)
+        (should (equal (overlay-get ov1 'face)
+                       (overlay-get ov1 'eglot-colorizer-face-fill)))
+        (should (equal (overlay-get ov2 'face)
+                       (overlay-get ov2 'eglot-colorizer-face-box)))))))
+
+;;; Async ordering, retries, narrowing, and theme changes
+
+(ert-deftest eglot-colorizer-drops-stale-replies ()
+  (let ((callbacks nil)
+        (eglot-colorizer-reveal-at-point nil)
+        (eglot-colorizer-backdrop "#000000")
+        (c-old (eglot-colorizer-test--color-info 0 0 10 1.0 0.0 0.0))
+        (c-new (eglot-colorizer-test--color-info 0 0 10 0.0 1.0 0.0)))
+    (eglot-colorizer-test--with-mock-eglot t
+        (lambda (_s _m _p cb) (push cb callbacks))
+      (insert "bg-red-500")
+      (eglot-colorizer-mode 1)
+      (eglot-colorizer-refresh)
+      (should (= (length callbacks) 2))
+      (let ((cb-new (nth 0 callbacks))
+            (cb-old (nth 1 callbacks)))
+        ;; Newer response arrives first.
+        (funcall cb-new (vector c-new))
+        (should (equal (overlay-get (car (eglot-colorizer-test--overlays))
+                                    'eglot-colorizer-color)
+                       "#00ff00"))
+        ;; Older response arrives late and must be ignored.
+        (funcall cb-old (vector c-old))
+        (should (equal (overlay-get (car (eglot-colorizer-test--overlays))
+                                    'eglot-colorizer-color)
+                       "#00ff00"))))))
+
+(ert-deftest eglot-colorizer-startup-retries-cancel-on-results ()
+  (let ((cb nil)
+        (c1 (eglot-colorizer-test--color-info 0 0 10 1.0 0.0 0.0)))
+    (eglot-colorizer-test--with-mock-eglot t
+        (lambda (_s _m _p success-fn) (setq cb success-fn))
+      (let ((eglot-colorizer-startup-delays '(60 120)))
+        (insert "bg-red-500")
+        (eglot-colorizer-mode 1)
+        (should (= (length eglot-colorizer--startup-timers) 2))
+        ;; Empty response keeps startup retries scheduled.
+        (funcall cb [])
+        (should (= (length eglot-colorizer--startup-timers) 2))
+        ;; Non-empty response cancels remaining startup retries.
+        (funcall cb (vector c1))
+        (should (null eglot-colorizer--startup-timers))))))
+
+(ert-deftest eglot-colorizer-narrowed-buffer ()
+  (let ((eglot-colorizer-reveal-at-point nil)
+        (eglot-colorizer-backdrop "#000000")
+        (c1 (eglot-colorizer-test--color-info 0 0 10 1.0 0.0 0.0))
+        (c2 (eglot-colorizer-test--color-info 1 0 11 0.0 0.0 1.0)))
+    (eglot-colorizer-test--with-mock-eglot t
+        (lambda (_s _m _p cb) (funcall cb (vector c1 c2)))
+      (insert "bg-red-500\nbg-blue-500\n")
+      ;; Narrow to line 2 only.
+      (goto-char (point-min))
+      (forward-line 1)
+      (narrow-to-region (point) (point-max))
+      (eglot-colorizer-mode 1)
+      (let ((ovs (eglot-colorizer-test--overlays)))
+        (should (= (length ovs) 2))
+        (save-restriction
+          (widen)
+          (should (equal (buffer-substring (overlay-start (nth 0 ovs))
+                                           (overlay-end (nth 0 ovs)))
+                         "bg-red-500"))
+          (should (equal (buffer-substring (overlay-start (nth 1 ovs))
+                                           (overlay-end (nth 1 ovs)))
+                         "bg-blue-500"))))
+      ;; Disabling while still narrowed clears all overlays, even outside restriction.
+      (eglot-colorizer-mode -1)
+      (should (null (eglot-colorizer-test--overlays))))))
+
+(ert-deftest eglot-colorizer-theme-change-reblends ()
+  (let ((fake-bg "#000000")
+        (eglot-colorizer-reveal-at-point nil)
+        (eglot-colorizer-backdrop nil)
+        (c1 (eglot-colorizer-test--color-info 0 0 11 1.0 1.0 1.0 0.5)))
+    (cl-letf (((symbol-function 'face-background)
+               (lambda (&rest _) fake-bg)))
+      (eglot-colorizer-test--with-mock-eglot t
+          (lambda (_s _m _p cb) (funcall cb (vector c1)))
+        (insert "bg-white/50")
+        (eglot-colorizer-mode 1)
+        (should (equal (overlay-get (car (eglot-colorizer-test--overlays))
+                                    'eglot-colorizer-color)
+                       "#808080"))
+        ;; Simulate switching to a white theme -> 50% white over white = #ffffff.
+        (setq fake-bg "#ffffff")
+        (eglot-colorizer--on-theme-change 'mock-theme)
+        (should (equal (overlay-get (car (eglot-colorizer-test--overlays))
+                                    'eglot-colorizer-color)
+                       "#ffffff"))))))
+
+;;; Global mode and eligibility tests
+
+(ert-deftest eglot-colorizer-eligibility ()
+  (eglot-colorizer-test--with-mock-eglot t #'ignore
+    (let ((eglot-colorizer-modes t))
+      (should (eglot-colorizer--eligible-p)))
+    (let ((eglot-colorizer-modes '(text-mode)))
+      (fundamental-mode)
+      (should-not (eglot-colorizer--eligible-p))
+      (text-mode)
+      (should (eglot-colorizer--eligible-p)))
+    (let ((eglot-colorizer-modes (lambda () (string-prefix-p "ok" (buffer-name)))))
+      (should-not (eglot-colorizer--eligible-p))))
+  ;; Incapable server is never eligible.
+  (eglot-colorizer-test--with-mock-eglot nil #'ignore
+    (let ((eglot-colorizer-modes t))
+      (should-not (eglot-colorizer--eligible-p)))))
+
+(ert-deftest eglot-colorizer-managed-mode-lifecycle ()
+  (let ((managed t)
+        (eglot-colorizer-startup-delays nil)
+        (eglot-colorizer-modes t)
+        (c1 (eglot-colorizer-test--color-info 0 0 10 1.0 0.0 0.0)))
+    (with-temp-buffer
+      (insert "bg-red-500")
+      (cl-letf (((symbol-function 'eglot-current-server)
+                 (lambda () (when managed 'mock-server)))
+                ((symbol-function 'eglot-managed-p)
+                 (lambda () managed))
+                ((symbol-function 'eglot-colorizer--capable-p)
+                 (lambda () managed))
+                ((symbol-function 'eglot--signal-textDocument/didChange)
+                 #'ignore)
+                ((symbol-function 'eglot--TextDocumentIdentifier)
+                 (lambda () '(:uri "file:///tmp/test.tsx")))
+                ((symbol-function 'jsonrpc-async-request)
+                 (lambda (_s _m _p &rest kwargs)
+                   (funcall (plist-get kwargs :success-fn) (vector c1)))))
+        (unwind-protect
+            (progn
+              (eglot-colorizer--managed-mode-hook)
+              (should eglot-colorizer-mode)
+              (should (= (length (eglot-colorizer-test--overlays)) 1))
+              ;; Detaching Eglot disables the mode and removes overlays.
+              (setq managed nil)
+              (eglot-colorizer--managed-mode-hook)
+              (should-not eglot-colorizer-mode)
+              (should (null (eglot-colorizer-test--overlays))))
+          (when eglot-colorizer-mode
+            (eglot-colorizer-mode -1)))))))
+
+(provide 'eglot-colorizer-test)
+;;; eglot-colorizer-test.el ends here
