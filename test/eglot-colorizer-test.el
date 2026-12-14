@@ -224,6 +224,111 @@ HANDLER is called as (funcall HANDLER server method params success-fn)."
                                     'eglot-colorizer-color)
                        "#00ff00"))))))
 
+(ert-deftest eglot-colorizer-edit-invalidates-in-flight-response ()
+  (let ((red (eglot-colorizer-test--color-info 0 0 7 1 0 0))
+        (shifted (eglot-colorizer-test--color-info 0 7 14 1 0 0))
+        callback)
+    (eglot-colorizer-test--with-mock-eglot t
+        (lambda (_s _m _p cb) (setq callback cb))
+      (insert "#ff0000")
+      (eglot-colorizer-mode 1)
+      (goto-char (point-min))
+      (insert "prefix ")
+      ;; The reply arrives before the idle timer sends the next request.
+      (funcall callback (vector red))
+      (should-not (eglot-colorizer-test--overlays))
+      (eglot-colorizer-refresh)
+      (should-not eglot-colorizer--timer)
+      ;; Fontification does not change LSP positions.
+      (put-text-property 1 3 'face 'bold)
+      (funcall callback (vector shifted))
+      (should (= 8 (overlay-start (car (eglot-colorizer-test--overlays))))))))
+
+(ert-deftest eglot-colorizer-rejects-replaced-server ()
+  (let (callback)
+    (eglot-colorizer-test--with-mock-eglot t
+        (lambda (_s _m _p cb) (setq callback cb))
+      (insert "#ff0000")
+      (eglot-colorizer-mode 1)
+      (cl-letf (((symbol-function 'eglot-current-server) (lambda () 'replacement)))
+        (funcall callback (vector (eglot-colorizer-test--color-info 0 0 7 1 0 0))))
+      (should-not (eglot-colorizer-test--overlays)))))
+
+(ert-deftest eglot-colorizer-startup-coalesces-slow-requests ()
+  (let ((red (eglot-colorizer-test--color-info 0 0 7 1 0 0))
+        callbacks retries)
+    (eglot-colorizer-test--with-mock-eglot t
+        (lambda (_s _m _p cb) (push cb callbacks))
+      (let ((eglot-colorizer-startup-delays '(1 2 3)))
+        (cl-letf (((symbol-function 'run-with-timer)
+                   (lambda (_delay _repeat fn &rest args)
+                     (push (lambda () (apply fn args)) retries))))
+          (insert "#ff0000")
+          (eglot-colorizer-mode 1)
+          (should (= 3 (length retries)))
+          (funcall (pop retries))
+          (funcall (pop retries))
+          (should (= 1 (length callbacks)))
+          (funcall (car callbacks) [])
+          (should (= 2 (length callbacks)))
+          (funcall (pop retries))
+          (funcall (car callbacks) (vector red))
+          (should (= 2 (length callbacks)))
+          (should (eglot-colorizer-test--overlays)))))))
+
+(ert-deftest eglot-colorizer-immediate-result-skips-retries ()
+  (let ((red (eglot-colorizer-test--color-info 0 0 7 1 0 0)))
+    (eglot-colorizer-test--with-mock-eglot t
+        (lambda (_s _m _p cb) (funcall cb (vector red)))
+      (let ((eglot-colorizer-startup-delays '(60)))
+        (insert "#ff0000")
+        (eglot-colorizer-mode 1)
+        (should-not eglot-colorizer--startup-timers)))))
+
+(ert-deftest eglot-colorizer-startup-delays-per-buffer ()
+  (eglot-colorizer-test--with-mock-eglot t #'ignore
+    (let ((eglot-colorizer-startup-delays
+           (lambda () (when (eq (eglot-current-server) 'mock-server) '(60)))))
+      (eglot-colorizer-mode 1)
+      (should (= (length eglot-colorizer--startup-timers) 1)))))
+
+(ert-deftest eglot-colorizer-idle-refresh-waits-for-busy-server ()
+  (let (callbacks idle)
+    (eglot-colorizer-test--with-mock-eglot t
+        (lambda (_s _m _p cb) (push cb callbacks))
+      (insert "#ff0000")
+      (eglot-colorizer-mode 1)
+      (cl-letf (((symbol-function 'run-with-idle-timer)
+                 (lambda (_delay _repeat fn &rest args)
+                   (setq idle (lambda () (apply fn args))))))
+        (goto-char 1)
+        (insert "prefix ")
+        (funcall idle))
+      (should (= 1 (length callbacks)))
+      (funcall (car callbacks) (vector (eglot-colorizer-test--color-info 0 0 7 1 0 0)))
+      (should-not (eglot-colorizer-test--overlays))
+      (should (= 2 (length callbacks)))
+      (funcall (car callbacks) (vector (eglot-colorizer-test--color-info 0 7 14 1 0 0)))
+      (should (= 8 (overlay-start (car (eglot-colorizer-test--overlays))))))))
+
+(ert-deftest eglot-colorizer-failed-request-releases-queued-refresh ()
+  (eglot-colorizer-test--with-mock-eglot t #'ignore
+    (let (requests)
+      (cl-letf (((symbol-function 'jsonrpc-async-request)
+                 (lambda (_s _m _p &rest opts) (push opts requests))))
+        (eglot-colorizer-mode 1)
+        (eglot-colorizer--maybe-refresh (current-buffer))
+        (should (= 1 (length requests)))
+        (funcall (plist-get (car requests) :error-fn) '(:message "busy"))
+        (should (= 2 (length requests)))
+        (eglot-colorizer--maybe-refresh (current-buffer))
+        (funcall (plist-get (car requests) :timeout-fn))
+        (should (= 3 (length requests)))
+        (eglot-colorizer--maybe-refresh (current-buffer))
+        (eglot-colorizer-mode -1)
+        (funcall (plist-get (car requests) :timeout-fn))
+        (should (= 3 (length requests)))))))
+
 (ert-deftest eglot-colorizer-startup-retries-cancel-on-results ()
   (let ((cb nil)
         (c1 (eglot-colorizer-test--color-info 0 0 10 1.0 0.0 0.0)))
@@ -237,6 +342,7 @@ HANDLER is called as (funcall HANDLER server method params success-fn)."
         (funcall cb [])
         (should (= (length eglot-colorizer--startup-timers) 2))
         ;; Non-empty response cancels remaining startup retries.
+        (eglot-colorizer-refresh)
         (funcall cb (vector c1))
         (should (null eglot-colorizer--startup-timers))))))
 
@@ -329,6 +435,35 @@ HANDLER is called as (funcall HANDLER server method params success-fn)."
   (eglot-colorizer-test--with-mock-eglot nil #'ignore
     (let ((eglot-colorizer-modes t))
       (should-not (eglot-colorizer--eligible-p)))))
+
+(ert-deftest eglot-colorizer-kill-last-buffer-removes-theme-hook ()
+  (skip-unless (boundp 'enable-theme-functions))
+  ;; `with-temp-buffer' suppresses kill-buffer-hook on recent Emacs.
+  (let ((enable-theme-functions nil)
+        (eglot-colorizer-startup-delays nil)
+        (a (generate-new-buffer " *colorizer-a*"))
+        (b (generate-new-buffer " *colorizer-b*")))
+    (unwind-protect
+        (progn
+          (with-current-buffer a (eglot-colorizer-mode 1))
+          (with-current-buffer b (eglot-colorizer-mode 1))
+          (kill-buffer a)
+          (should (memq #'eglot-colorizer--on-theme-change enable-theme-functions))
+          (kill-buffer b)
+          (should-not (memq #'eglot-colorizer--on-theme-change enable-theme-functions)))
+      (when (buffer-live-p a) (kill-buffer a))
+      (when (buffer-live-p b) (kill-buffer b)))))
+
+(ert-deftest eglot-colorizer-change-major-mode-cleans-up ()
+  (let ((red (eglot-colorizer-test--color-info 0 0 7 1 0 0)))
+    (eglot-colorizer-test--with-mock-eglot t
+        (lambda (_s _m _p cb) (funcall cb (vector red)))
+      (insert "#ff0000")
+      (eglot-colorizer-mode 1)
+      (should (eglot-colorizer-test--overlays))
+      (text-mode)
+      (should-not eglot-colorizer-mode)
+      (should-not (eglot-colorizer-test--overlays)))))
 
 (ert-deftest eglot-colorizer-managed-mode-lifecycle ()
   (let ((managed t)

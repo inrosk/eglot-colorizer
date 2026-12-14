@@ -25,8 +25,8 @@ outlined so the cursor stays legible./
 - *Translucent colors:* alpha-blends semi-transparent colors (such as
   Tailwind's =bg-white/50= or CSS =rgba(...)=) against your theme background
   or a pinned backdrop color, updating automatically on theme changes.
-- *Async & race-free:* debounces edits, drops stale async replies, and
-  retries briefly after startup for slow-booting servers like Tailwind.
+- *Asynchronous updates:* combines automatic refreshes while the server is
+  busy and discards replies after edits, server changes or newer requests.
 
 * Installation
 
@@ -107,10 +107,28 @@ Run =doom sync= and restart Emacs.
 | =eglot-colorizer-reveal-at-point=   | =t=         | Outline the swatch under point in ='background= style.        |
 | =eglot-colorizer-backdrop=          | =nil=       | Backdrop for alpha blending (=nil= uses the =default= face).  |
 | =eglot-colorizer-idle-delay=        | =0.5=       | Idle delay in seconds before refreshing after edits.          |
-| =eglot-colorizer-startup-delays=    | ='(0.5 3 8)= | Startup retry delays in seconds; canceled once colors arrive. |
+| =eglot-colorizer-startup-delays=    | ='(0.5 3 8)= | Startup retry times in seconds, or a function returning them. |
 | =eglot-colorizer-request-timeout=   | =10=        | Timeout in seconds for LSP requests.                          |
 | =eglot-colorizer-modes=             | =t=         | Restrict global mode to a list of major modes or a predicate. |
 | =eglot-colorizer-overlay-priority=  | =nil=       | Optional integer overlay priority.                            |
+
+** Startup retries
+
+Some servers return an empty list until they finish indexing. Retry times
+are measured from mode activation. The first nonempty result cancels all
+remaining retries. Set =eglot-colorizer-startup-delays= to nil to send
+only the initial request at startup, or use a function to choose per buffer.
+
+#+begin_src emacs-lisp
+(setq eglot-colorizer-startup-delays
+      (lambda ()
+        (when (derived-mode-p 'tsx-ts-mode 'html-mode)
+          '(0.5 3 8))))
+#+end_src
+
+If a request is still in progress, automatic updates wait and send at
+most one follow-up. =M-x eglot-colorizer-refresh= requests colors
+immediately and supersedes any pending reply.
 
 ** Display styles
 

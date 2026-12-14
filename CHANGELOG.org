@@ -10,5 +10,8 @@
 - Alpha-blend translucent colors against the editor theme or a pinned
   backdrop, re-blending automatically on theme changes.
 - Reveal swatches under point as an outline in ='background= style.
-- Debounce edits, drop stale async replies, handle narrowed buffers, and
-  cancel startup retries as soon as initial colors arrive.
+- Discard replies for outdated text, replaced servers and superseded requests.
+- Combine automatic refreshes while a request is pending. Allow startup
+  delays to vary by buffer and cancel retries when colors arrive.
+- Clear timers and overlays on major mode changes and remove the theme hook
+  when the last colorized buffer closes.

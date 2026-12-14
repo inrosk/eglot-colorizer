@@ -100,9 +100,10 @@ switching the token at point to a colored box preserves readability."
   "Retry delays (in seconds) after enabling `eglot-colorizer-mode'.
 Some servers (such as `tailwindcss-language-server') advertise
 `colorProvider' immediately during initialization but return empty color
-lists until project indexing completes.  Remaining retries are canceled
-as soon as a non-empty response arrives.  Set to nil to disable retries."
-  :type '(repeat number))
+lists until project indexing completes.  Overlapping retries are combined
+and a non-empty response cancels the rest.  Set to nil to disable retries,
+or supply a function of no arguments returning delays for this buffer."
+  :type '(choice (repeat number) function))
 
 (defcustom eglot-colorizer-request-timeout 10
   "Timeout in seconds for `textDocument/documentColor' requests."
@@ -135,8 +136,11 @@ Regardless of this setting, the active server must advertise
 (defvar-local eglot-colorizer--startup-timers nil
   "Pending startup retry timers waiting for initial colors.")
 
-(defvar-local eglot-colorizer--request-id 0
-  "Monotonic request counter used to discard stale async replies.")
+(defvar-local eglot-colorizer--pending nil
+  "Unique (SERVER . TEXT-TICK) cons for the current request, or nil.")
+
+(defvar-local eglot-colorizer--refresh-due nil
+  "Whether an automatic refresh came due during the current request.")
 
 (put 'eglot-colorizer 'evaporate t)
 
@@ -349,80 +353,97 @@ Intended for `post-command-hook'."
       (cancel-timer timer)))
   (setq eglot-colorizer--startup-timers nil))
 
-(defun eglot-colorizer--cancel-timers ()
-  "Cancel debounce and startup timers in the current buffer."
+(defun eglot-colorizer--cancel-debounce ()
+  "Cancel the pending idle refresh, including any queued refresh."
   (when (timerp eglot-colorizer--timer)
     (cancel-timer eglot-colorizer--timer))
-  (setq eglot-colorizer--timer nil)
-  (eglot-colorizer--cancel-startup-timers))
+  (setq eglot-colorizer--timer nil
+        eglot-colorizer--refresh-due nil))
 
-(defun eglot-colorizer--apply-response (buf id colors)
-  "Apply LSP COLORS response to BUF if request ID is still current."
-  (when (and (buffer-live-p buf)
-             (with-current-buffer buf
-               (and eglot-colorizer-mode
-                    (= id eglot-colorizer--request-id))))
+(defun eglot-colorizer--apply-response (colors)
+  "Replace the swatches in the current buffer with COLORS."
+  (when (> (length colors) 0)
+    (eglot-colorizer--cancel-startup-timers)
+    (setq eglot-colorizer--refresh-due nil))
+  (save-excursion
+    (save-restriction
+      (widen)
+      (let ((backdrop (eglot-colorizer--backdrop-rgb)))
+        (eglot-colorizer--clear)
+        (seq-doseq (info colors)
+          (eglot-colorizer--make-overlay info backdrop))
+        (eglot-colorizer--sync-point)))))
+
+(defun eglot-colorizer--finish-request (buf request &optional success colors)
+  "Finish REQUEST in BUF.  Only apply COLORS on a current SUCCESS."
+  (when (buffer-live-p buf)
     (with-current-buffer buf
-      (when (and colors (> (length colors) 0))
-        (eglot-colorizer--cancel-startup-timers))
-      (save-excursion
-        (save-restriction
-          (widen)
-          (let ((backdrop (eglot-colorizer--backdrop-rgb)))
-            (eglot-colorizer--clear)
-            (seq-doseq (info colors)
-              (eglot-colorizer--make-overlay info backdrop))
-            (eglot-colorizer--sync-point)))))))
+      (when (eq request eglot-colorizer--pending)
+        (setq eglot-colorizer--pending nil)
+        (when (and eglot-colorizer-mode (eglot-managed-p)
+                   (eq (car request) (eglot-current-server)))
+          (when (and success (= (cdr request) (buffer-chars-modified-tick)))
+            (eglot-colorizer--apply-response colors))
+          (when eglot-colorizer--refresh-due
+            (eglot-colorizer-refresh)))))))
 
 ;;;###autoload
 (defun eglot-colorizer-refresh ()
   "Request document colors from Eglot and repaint the current buffer."
   (interactive)
   (let ((server (eglot-current-server))
-        (buf (current-buffer))
-        (id (cl-incf eglot-colorizer--request-id)))
-    (when (and server (eglot-managed-p) (eglot-colorizer--capable-p))
+        (buf (current-buffer)))
+    (when (and eglot-colorizer-mode server (eglot-managed-p)
+               (eglot-colorizer--capable-p))
+      (eglot-colorizer--cancel-debounce)
       (when (fboundp 'eglot--signal-textDocument/didChange)
         (eglot--signal-textDocument/didChange))
-      (jsonrpc-async-request
-       server :textDocument/documentColor
-       `(:textDocument ,(eglot--TextDocumentIdentifier))
-       :success-fn
-       (lambda (colors)
-         (eglot-colorizer--apply-response buf id colors))
-       :error-fn #'ignore
-       :timeout-fn #'ignore
-       :timeout eglot-colorizer-request-timeout))))
+      (let* ((request (cons server (buffer-chars-modified-tick)))
+             (failed (lambda (&rest _) (eglot-colorizer--finish-request buf request))))
+        (setq eglot-colorizer--pending request)
+        (condition-case err
+            (jsonrpc-async-request
+             server :textDocument/documentColor
+             `(:textDocument ,(eglot--TextDocumentIdentifier))
+             :success-fn (lambda (colors)
+                           (eglot-colorizer--finish-request buf request t colors))
+             :error-fn failed :timeout-fn failed
+             :timeout eglot-colorizer-request-timeout)
+          (error
+           (funcall failed)
+           (signal (car err) (cdr err))))))))
+
+(defun eglot-colorizer--maybe-refresh (buf &optional idle)
+  "Refresh BUF automatically, combining requests while the server is busy.
+An IDLE refresh takes precedence over startup retries."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (when idle (setq eglot-colorizer--timer nil))
+      (when (and eglot-colorizer-mode (not eglot-colorizer--timer))
+        (if eglot-colorizer--pending
+            (setq eglot-colorizer--refresh-due t)
+          (eglot-colorizer-refresh))))))
 
 (defun eglot-colorizer--schedule (&rest _)
   "Schedule a debounced color refresh after buffer edits."
-  (when (timerp eglot-colorizer--timer)
-    (cancel-timer eglot-colorizer--timer))
-  (let ((buf (current-buffer)))
-    (setq eglot-colorizer--timer
-          (run-with-idle-timer
-           eglot-colorizer-idle-delay nil
-           (lambda ()
-             (when (buffer-live-p buf)
-               (with-current-buffer buf
-                 (when eglot-colorizer-mode
-                   (eglot-colorizer-refresh)))))))))
+  (eglot-colorizer--cancel-debounce)
+  (setq eglot-colorizer--timer
+        (run-with-idle-timer eglot-colorizer-idle-delay nil
+                             #'eglot-colorizer--maybe-refresh (current-buffer) t)))
 
 (defun eglot-colorizer--schedule-startup ()
   "Trigger an initial color refresh and optional startup retries."
   (eglot-colorizer--cancel-startup-timers)
-  (eglot-colorizer-refresh)
-  (let ((buf (current-buffer)))
-    (dolist (delay eglot-colorizer-startup-delays)
-      (push
-       (run-with-timer
-        delay nil
-        (lambda ()
-          (when (buffer-live-p buf)
-            (with-current-buffer buf
-              (when eglot-colorizer-mode
-                (eglot-colorizer-refresh))))))
-       eglot-colorizer--startup-timers))))
+  (let ((delays (if (functionp eglot-colorizer-startup-delays)
+                    (funcall eglot-colorizer-startup-delays)
+                  eglot-colorizer-startup-delays)))
+    (dolist (delay delays)
+      (push (run-with-timer delay nil #'eglot-colorizer--maybe-refresh
+                            (current-buffer))
+            eglot-colorizer--startup-timers)))
+  (unless (and eglot-colorizer--pending
+               (eq (car eglot-colorizer--pending) (eglot-current-server)))
+    (eglot-colorizer-refresh)))
 
 (defun eglot-colorizer--on-theme-change (&rest _)
   "Re-blend translucent swatches across active buffers after a theme change."
@@ -439,9 +460,10 @@ Intended for `post-command-hook'."
                    (buffer-list))
     (remove-hook 'enable-theme-functions #'eglot-colorizer--on-theme-change)))
 
-(defun eglot-colorizer--on-kill-buffer ()
-  "Clean up timers when a colorized buffer is killed."
-  (eglot-colorizer--cancel-timers))
+(defun eglot-colorizer--disable ()
+  "Clean up before killing the buffer or changing its major mode."
+  (when eglot-colorizer-mode
+    (eglot-colorizer-mode -1)))
 
 (defun eglot-colorizer--on-managed-off ()
   "Disable `eglot-colorizer-mode' when `eglot--managed-mode' turns off.
@@ -460,7 +482,8 @@ teardown, so this ensures cleanup across all Eglot versions."
       (progn
         (add-hook 'after-change-functions #'eglot-colorizer--schedule nil t)
         (add-hook 'post-command-hook #'eglot-colorizer--sync-point nil t)
-        (add-hook 'kill-buffer-hook #'eglot-colorizer--on-kill-buffer nil t)
+        (add-hook 'kill-buffer-hook #'eglot-colorizer--disable nil t)
+        (add-hook 'change-major-mode-hook #'eglot-colorizer--disable nil t)
         (with-suppressed-warnings ((obsolete eglot--managed-mode-hook))
           (add-hook 'eglot--managed-mode-hook #'eglot-colorizer--on-managed-off nil t))
         (when (boundp 'enable-theme-functions)
@@ -468,10 +491,13 @@ teardown, so this ensures cleanup across all Eglot versions."
         (eglot-colorizer--schedule-startup))
     (remove-hook 'after-change-functions #'eglot-colorizer--schedule t)
     (remove-hook 'post-command-hook #'eglot-colorizer--sync-point t)
-    (remove-hook 'kill-buffer-hook #'eglot-colorizer--on-kill-buffer t)
+    (remove-hook 'kill-buffer-hook #'eglot-colorizer--disable t)
+    (remove-hook 'change-major-mode-hook #'eglot-colorizer--disable t)
     (with-suppressed-warnings ((obsolete eglot--managed-mode-hook))
       (remove-hook 'eglot--managed-mode-hook #'eglot-colorizer--on-managed-off t))
-    (eglot-colorizer--cancel-timers)
+    (setq eglot-colorizer--pending nil)
+    (eglot-colorizer--cancel-debounce)
+    (eglot-colorizer--cancel-startup-timers)
     (eglot-colorizer--clear)
     (eglot-colorizer--maybe-remove-theme-hook)))
 
