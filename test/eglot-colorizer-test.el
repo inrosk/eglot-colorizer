@@ -117,6 +117,7 @@ HANDLER is called as (funcall HANDLER server method params success-fn)."
           (should (equal (substring-no-properties before) "■ "))
           (should (equal (get-text-property 0 'face before)
                          '(:foreground "#ff0000")))
+          (should-not (get-text-property 0 'cursor before))
           (should-not (overlay-get ov 'face)))))
     ;; swatch style (whitespace -> :background)
     (let ((eglot-colorizer-style 'swatch)
@@ -286,6 +287,30 @@ HANDLER is called as (funcall HANDLER server method params success-fn)."
         (should (equal (overlay-get (car (eglot-colorizer-test--overlays))
                                     'eglot-colorizer-color)
                        "#ffffff"))))))
+
+(ert-deftest eglot-colorizer-setopt-rerenders-live ()
+  (let ((orig-style eglot-colorizer-style)
+        (orig-prio eglot-colorizer-overlay-priority)
+        (eglot-colorizer-reveal-at-point nil)
+        (eglot-colorizer-backdrop "#000000")
+        (c1 (eglot-colorizer-test--color-info 0 0 10 1.0 0.0 0.0)))
+    (unwind-protect
+        (eglot-colorizer-test--with-mock-eglot t
+            (lambda (_s _m _p cb) (funcall cb (vector c1)))
+          (insert "bg-red-500")
+          (eglot-colorizer-mode 1)
+          (let ((ov (car (eglot-colorizer-test--overlays))))
+            (should (equal (overlay-get ov 'face)
+                           '(:background "#ff0000" :foreground "#000000")))
+            (setopt eglot-colorizer-style 'swatch
+                    eglot-colorizer-overlay-priority 42)
+            (should-not (overlay-get ov 'face))
+            (should (stringp (overlay-get ov 'before-string)))
+            (should (= (overlay-get ov 'priority) 42))
+            (setopt eglot-colorizer-overlay-priority nil)
+            (should-not (overlay-get ov 'priority))))
+      (setopt eglot-colorizer-style orig-style
+              eglot-colorizer-overlay-priority orig-prio))))
 
 ;;; Global mode and eligibility tests
 

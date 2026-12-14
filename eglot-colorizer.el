@@ -32,11 +32,22 @@
 (require 'eglot)
 (require 'jsonrpc)
 (require 'seq)
+(require 'subr-x)
 
 (defgroup eglot-colorizer nil
   "Render LSP `textDocument/documentColor' swatches in Eglot buffers."
   :group 'eglot
   :prefix "eglot-colorizer-")
+
+(defun eglot-colorizer--set-and-rerender (symbol value)
+  "Set SYMBOL to VALUE and repaint active `eglot-colorizer-mode' buffers."
+  (set-default symbol value)
+  (when (fboundp 'eglot-colorizer--rerender)
+    (dolist (buf (buffer-list))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf
+          (when (bound-and-true-p eglot-colorizer-mode)
+            (eglot-colorizer--rerender)))))))
 
 (defcustom eglot-colorizer-style 'background
   "How color swatches are displayed in the buffer.
@@ -53,13 +64,15 @@ Possible values:
                  (const :tag "Prefix swatch" swatch)
                  (const :tag "Box outline" box)
                  (const :tag "Underline" underline)
-                 (function :tag "Custom renderer")))
+                 (function :tag "Custom renderer"))
+  :set #'eglot-colorizer--set-and-rerender)
 
 (defcustom eglot-colorizer-swatch-string "■ "
   "String prepended before color tokens when `eglot-colorizer-style' is `swatch'.
 Non-whitespace strings are rendered using the color as `:foreground'.
 Whitespace-only strings (such as \"  \") are rendered using `:background'."
-  :type 'string)
+  :type 'string
+  :set #'eglot-colorizer--set-and-rerender)
 
 (defcustom eglot-colorizer-idle-delay 0.5
   "Seconds of idle time after an edit before colors are re-requested."
@@ -72,14 +85,16 @@ composited over this backdrop.  When nil, use the background of the
 `default' face (updating automatically on theme changes).  A color string
 such as \"#ffffff\" pins the backdrop, which is useful when previewing
 light-theme UI styles inside a dark Emacs theme."
-  :type '(choice (const :tag "Editor background" nil) color))
+  :type '(choice (const :tag "Editor background" nil) color)
+  :set #'eglot-colorizer--set-and-rerender)
 
 (defcustom eglot-colorizer-reveal-at-point t
   "When non-nil, outline the swatch under point instead of filling it.
 Only applies when `eglot-colorizer-style' is `background'.  Because the
 cursor has a fixed color that can vanish against matching swatches,
 switching the token at point to a colored box preserves readability."
-  :type 'boolean)
+  :type 'boolean
+  :set #'eglot-colorizer--set-and-rerender)
 
 (defcustom eglot-colorizer-startup-delays '(0.5 3 8)
   "Retry delays (in seconds) after enabling `eglot-colorizer-mode'.
@@ -106,7 +121,8 @@ Regardless of this setting, the active server must advertise
 
 (defcustom eglot-colorizer-overlay-priority nil
   "Optional integer priority assigned to color swatch overlays."
-  :type '(choice (const :tag "Default" nil) integer))
+  :type '(choice (const :tag "Default" nil) integer)
+  :set #'eglot-colorizer--set-and-rerender)
 
 (defvar eglot-colorizer-mode)
 
@@ -210,7 +226,7 @@ Uses `eglot-colorizer-swatch-string' as the template."
   (let* ((str eglot-colorizer-swatch-string)
          (blank-p (string-blank-p str))
          (face (if blank-p `(:background ,hex) `(:foreground ,hex))))
-    (propertize str 'face face 'cursor t)))
+    (propertize str 'face face)))
 
 (defun eglot-colorizer--apply-style (ov hex fg alpha info)
   "Apply the configured `eglot-colorizer-style' to overlay OV.
@@ -224,8 +240,7 @@ ALPHA is the original 0.0-1.0 opacity, and INFO is the raw LSP plist."
   (overlay-put ov 'before-string nil)
   (overlay-put ov 'eglot-colorizer-face-fill nil)
   (overlay-put ov 'eglot-colorizer-face-box nil)
-  (when eglot-colorizer-overlay-priority
-    (overlay-put ov 'priority eglot-colorizer-overlay-priority))
+  (overlay-put ov 'priority eglot-colorizer-overlay-priority)
   (pcase eglot-colorizer-style
     ('background
      (let ((fill `(:background ,hex :foreground ,fg))
